@@ -1,5 +1,6 @@
 import csv
 import sqlite3
+import query
 
 from constants import (
     CSV_PATH,
@@ -7,10 +8,13 @@ from constants import (
     POPULATIONS,
     PERCENTAGE_TOTAL,
     PERCENTAGE_TOLERANCE,
+    SUMMARY_PREVIEW_LIMIT,
 )
 
 
-# Read the CSV file and return each sample as a dictionary.
+# Read the source CSV into a list of sample dictionaries.
+# Input: None; uses CSV_PATH from constants.py.
+# Output: A list of dictionaries mapping column names to CSV string values.d
 def extract_data():
     with CSV_PATH.open(newline="", encoding="utf-8-sig") as file:
         reader = csv.DictReader(file)
@@ -19,10 +23,12 @@ def extract_data():
     return rows
 
 
-# Convert CSV rows into records for the four database tables.
-# Remove repeated project and subject entries, convert numeric values,
-# and check for inconsistent subject metadata or duplicate samples.
+# Organize CSV rows into records for the four database tables.
+# Input: A list of dictionaries returned by extract_data().
+# Output: A dictionary mapping table names to lists of tuples ready for insertion.
 def transform_data(rows):
+    # A set deduplicates projects; dictionaries identify repeated subjects and samples.
+    # Repeated subjects must have matching metadata; repeated sample IDs raise an error.
     projects = set()
     subjects = {}
     samples = {}
@@ -61,6 +67,9 @@ def transform_data(rows):
         if sample_id in samples:
             raise ValueError(f"Duplicate sample ID: {sample_id}")
 
+        # Numeric strings become integers, and blank responses become None (SQL NULL).
+        # The five population columns become five separate cell-count records per sample.
+        # Tuple values must follow the column order in the corresponding INSERT statements.
         sample = (
             sample_id,
             subject_id,
@@ -96,154 +105,58 @@ def transform_data(rows):
     return records
 
 
-# Create the database tables and their validation constraints.
-# Foreign keys connect projects, subjects, samples, and cell counts.
+# Create the relational tables and constraints defined in query.py.
+# Input: An open SQLite connection.
+# Output: None; creates any missing tables in the connected database.
 def create_schema(connection):
-    connection.executescript("""
-        CREATE TABLE IF NOT EXISTS projects (
-            project_id TEXT PRIMARY KEY NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS subjects (
-            subject_id TEXT PRIMARY KEY NOT NULL,
-            project_id TEXT NOT NULL,
-            condition TEXT NOT NULL,
-            age INTEGER NOT NULL CHECK (age >= 0),
-            sex TEXT NOT NULL CHECK (sex IN ('M', 'F')),
-            treatment TEXT NOT NULL,
-            response TEXT CHECK (response IN ('yes', 'no')),
-            FOREIGN KEY (project_id)
-                REFERENCES projects(project_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS samples (
-            sample_id TEXT PRIMARY KEY NOT NULL,
-            subject_id TEXT NOT NULL,
-            sample_type TEXT NOT NULL,
-            time_from_treatment_start INTEGER NOT NULL,
-            FOREIGN KEY (subject_id)
-                REFERENCES subjects(subject_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS cell_counts (
-            sample_id TEXT NOT NULL,
-            population TEXT NOT NULL CHECK (
-                population IN (
-                    'b_cell',
-                    'cd8_t_cell',
-                    'cd4_t_cell',
-                    'nk_cell',
-                    'monocyte'
-                )
-            ),
-            count INTEGER NOT NULL CHECK (count >= 0),
-            PRIMARY KEY (sample_id, population),
-            FOREIGN KEY (sample_id)
-                REFERENCES samples(sample_id)
-        );
-    """)
+    connection.executescript(query.CREATE_SCHEMA)
 
 
-# Replace existing records with the transformed CSV data.
-# Run all deletions and insertions in one transaction so a failed
-# insertion rolls back the changes and preserves previously loaded data.
+# Replace existing table contents with the transformed records.
+# Input: An open SQLite connection and the dictionary returned by transform_data().
+# Output: None; updates the database and commits the transaction on success.
 def load_data(connection, records):
     with connection:
-        # Delete children before parents.
-        connection.execute("DELETE FROM cell_counts")
-        connection.execute("DELETE FROM samples")
-        connection.execute("DELETE FROM subjects")
-        connection.execute("DELETE FROM projects")
+        connection.execute(query.DELETE_CELL_COUNTS)
+        connection.execute(query.DELETE_SAMPLES)
+        connection.execute(query.DELETE_SUBJECTS)
+        connection.execute(query.DELETE_PROJECTS)
 
-        # Insert parents before children.
         connection.executemany(
-            """
-            INSERT INTO projects (project_id)
-            VALUES (?)
-            """,
+            query.INSERT_PROJECTS,
             records["projects"],
         )
 
         connection.executemany(
-            """
-            INSERT INTO subjects (
-                subject_id,
-                project_id,
-                condition,
-                age,
-                sex,
-                treatment,
-                response
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
+            query.INSERT_SUBJECTS,
             records["subjects"],
         )
 
         connection.executemany(
-            """
-            INSERT INTO samples (
-                sample_id,
-                subject_id,
-                sample_type,
-                time_from_treatment_start
-            )
-            VALUES (?, ?, ?, ?)
-            """,
+            query.INSERT_SAMPLES,
             records["samples"],
         )
 
         connection.executemany(
-            """
-            INSERT INTO cell_counts (
-                sample_id,
-                population,
-                count
-            )
-            VALUES (?, ?, ?)
-            """,
+            query.INSERT_CELL_COUNTS,
             records["cell_counts"],
         )
 
 
-# Create a view containing each population's count and percentage
-# of the total cells in its sample. Zero totals produce NULL percentages.
+# Create the view that calculates sample totals and population percentages.
+# Input: An open SQLite connection.
+# Output: None; creates population_frequencies if it does not already exist.
 def create_summary_view(connection):
-    connection.execute("""
-        CREATE VIEW IF NOT EXISTS population_frequencies AS
-
-        WITH sample_totals AS (
-            SELECT
-                sample_id,
-                SUM(count) AS total_count
-            FROM cell_counts
-            GROUP BY sample_id
-        )
-
-        SELECT
-            c.sample_id AS sample,
-            t.total_count,
-            c.population,
-            c.count,
-            100.0 * c.count / NULLIF(t.total_count, 0) AS percentage
-        FROM cell_counts AS c
-        JOIN sample_totals AS t
-            ON c.sample_id = t.sample_id
-    """)
+    connection.execute(query.CREATE_SUMMARY_VIEW)
 
 
-# Confirm that each table contains the expected number of records.
-# Raise an error if a database row count differs from the prepared data.
+# Check that each table contains the expected number of records.
+# Input: An open SQLite connection and the transformed records dictionary.
+# Output: None; prints row counts or raises RuntimeError when a count differs.
 def verify_row_counts(connection, records):
-    queries = {
-        "projects": "SELECT COUNT(*) FROM projects",
-        "subjects": "SELECT COUNT(*) FROM subjects",
-        "samples": "SELECT COUNT(*) FROM samples",
-        "cell_counts": "SELECT COUNT(*) FROM cell_counts",
-    }
+    for table_name, statement in query.ROW_COUNT_QUERIES.items():
+        result = connection.execute(statement).fetchone()
 
-    for table_name, query in queries.items():
-        result = connection.execute(query).fetchone()
         actual_count = result[0]
         expected_count = len(records[table_name])
 
@@ -256,22 +169,66 @@ def verify_row_counts(connection, records):
         print(f"{table_name}: {actual_count} rows loaded")
 
 
-# Display the first ten summary rows to check the Part 2 output.
-# Round percentages only for display, preserving precision in the view.
-def display_summary_preview(connection):
-    summary_rows = connection.execute("""
-        SELECT
-            sample,
-            total_count,
-            population,
-            count,
-            percentage
-        FROM population_frequencies
-        ORDER BY sample, population
-        LIMIT 10
-    """).fetchall()
+# Check population completeness and percentage totals for each sample.
+# Input: An open SQLite connection; expected values come from constants.py.
+# Output: None; prints validation results or raises ValueError for failed checks.
+def validate_summary(connection):
+    parameters = (len(POPULATIONS),)
 
-    print("\nPopulation frequencies — first 10 rows:")
+    incomplete_samples = connection.execute(
+        query.FIND_INCOMPLETE_SAMPLES,
+        parameters,
+    ).fetchall()
+
+    if incomplete_samples:
+        raise ValueError(
+            f"{len(incomplete_samples)} samples have missing "
+            "or unexpected population records."
+        )
+
+    parameters = (
+        PERCENTAGE_TOTAL,
+        PERCENTAGE_TOLERANCE,
+    )
+
+    invalid_totals = connection.execute(
+        query.FIND_INVALID_PERCENTAGE_TOTALS,
+        parameters,
+    ).fetchall()
+
+    if invalid_totals:
+        raise ValueError(
+            f"{len(invalid_totals)} samples have percentages "
+            "that do not sum to approximately 100%."
+        )
+
+    result = connection.execute(
+        query.COUNT_ZERO_TOTAL_SAMPLES
+    ).fetchone()
+
+    zero_total_count = result[0]
+
+    print("\nSummary validation passed.")
+    print(f"Each sample contains {len(POPULATIONS)} populations.")
+    print("Percentages sum to approximately 100% for nonzero samples.")
+    print(f"Samples with undefined percentages: {zero_total_count}")
+
+
+# Print a limited preview of the population-frequency summary.
+# Input: An open SQLite connection; the row limit comes from SUMMARY_PREVIEW_LIMIT.
+# Output: None; prints sample IDs, totals, populations, counts, and percentages.
+def display_summary_preview(connection):
+    parameters = (SUMMARY_PREVIEW_LIMIT,)
+
+    summary_rows = connection.execute(
+        query.SELECT_SUMMARY_PREVIEW,
+        parameters,
+    ).fetchall()
+
+    print(
+        f"\nPopulation frequencies — "
+        f"first {SUMMARY_PREVIEW_LIMIT} rows:"
+    )
     print("sample | total_count | population | count | percentage")
 
     for row in summary_rows:
@@ -288,8 +245,9 @@ def display_summary_preview(connection):
         )
 
 
-# Coordinate extraction, transformation, database loading,
-# verification, and the summary preview. Always close the connection.
+# Run extraction, transformation, loading, validation, and the summary preview.
+# Input: None; file paths and settings come from constants.py.
+# Output: None; creates or refreshes the database and prints progress and results.
 def main():
     rows = extract_data()
     print(f"Extracted {len(rows)} samples.")
@@ -302,7 +260,7 @@ def main():
     connection = sqlite3.connect(DB_PATH)
 
     try:
-        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(query.ENABLE_FOREIGN_KEYS)
 
         create_schema(connection)
         load_data(connection, records)
@@ -310,66 +268,13 @@ def main():
         connection.commit()
 
         verify_row_counts(connection, records)
+        validate_summary(connection)
         display_summary_preview(connection)
 
     finally:
         connection.close()
 
-# Check population completeness and percentage totals for every sample.
-# Report zero-total samples separately because their percentages are undefined.
-def validate_summary(connection):
-    incomplete_samples = connection.execute(
-        """
-        SELECT
-            s.sample_id,
-            COUNT(c.population)
-        FROM samples AS s
-        LEFT JOIN cell_counts AS c
-            ON s.sample_id = c.sample_id
-        GROUP BY s.sample_id
-        HAVING COUNT(c.population) != ?
-        """,
-        (len(POPULATIONS),),
-    ).fetchall()
-
-    if incomplete_samples:
-        raise ValueError(
-            f"{len(incomplete_samples)} samples have missing "
-            "or unexpected population records."
-        )
-
-    invalid_totals = connection.execute(
-        """
-        SELECT
-            sample,
-            SUM(percentage)
-        FROM population_frequencies
-        WHERE total_count > 0
-        GROUP BY sample
-        HAVING ABS(SUM(percentage) - ?) > ?
-        """,
-        (PERCENTAGE_TOTAL, PERCENTAGE_TOLERANCE),
-    ).fetchall()
-
-    if invalid_totals:
-        raise ValueError(
-            f"{len(invalid_totals)} samples have percentages "
-            "that do not sum to approximately 100%."
-        )
-
-    result = connection.execute("""
-        SELECT COUNT(DISTINCT sample)
-        FROM population_frequencies
-        WHERE total_count = 0
-    """).fetchone()
-
-    zero_total_count = result[0]
-
-    print("\nSummary validation passed.")
-    print(f"Each sample contains {len(POPULATIONS)} populations.")
-    print("Percentages sum to approximately 100% for nonzero samples.")
-    print(f"Samples with undefined percentages: {zero_total_count}")
-
-
+# Run the pipeline only when this file is executed directly.
+# Importing its functions from another module does not automatically run main().
 if __name__ == "__main__":
     main()

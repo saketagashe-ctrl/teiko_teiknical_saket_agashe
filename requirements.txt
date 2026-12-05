@@ -1,2 +1,4 @@
 scipy
 plotly
+pandas
+streamlit
